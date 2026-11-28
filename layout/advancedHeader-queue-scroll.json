@@ -1,0 +1,19 @@
+{
+  "comp": "queue-scroll",
+  "script": "https://YOUR-HOST.example.com/queue-scroll.js",
+  "attributes": {
+    "darkmode": "$STORE.app.darkMode"
+  },
+  "properties": {
+    "orgId": "$STORE.agent.orgId",
+    "agentId": "$STORE.agent.agentDbId",
+    "teamId": "$STORE.agent.teamId",
+    "token": "$STORE.auth.accessToken",
+    "region": "us1",
+    "channels": "",
+    "showSummary": true,
+    "pollInterval": 30,
+    "warnContacts": 3,
+    "alertWaitSeconds": 120
+  }
+}

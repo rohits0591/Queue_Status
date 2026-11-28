@@ -1,0 +1,23 @@
+<!doctype html>
+<!--
+  Standalone test harness for the <queue-scroll> web component.
+
+  Values are read from .env.local (copy env.template to .env.local and fill it in).
+  In the Agent Desktop they are injected via $STORE.* bindings instead.
+
+  Dev server:       npm run dev    (http://localhost:5173/)
+  Build + preview:  npm run demo   (bundle at http://localhost:4173/queue-scroll.js)
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WxCC Queue Scroll Widget — Standalone Test</title>
+    <link rel="stylesheet" href="/src/index.css" />
+    <script type="module" src="/src/dev.ts"></script>
+  </head>
+  <body>
+    <queue-scroll></queue-scroll>
+  </body>
+</html>
