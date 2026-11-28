@@ -32,6 +32,7 @@
  *                messaging and Custom Messaging (BYOC). Matching is done in the
  *                browser against the Search API's channelType value, so any new
  *                channel type Cisco adds is shown automatically.
+ *   queueIds     Optional comma-separated queue IDs; skips queue discovery when set
  *   showSummary  Show a per-channel total at the start of the ticker (default true)
  *   pollInterval Seconds between Search API polls (default 30, minimum 10)
  *   warnContacts Contacts waiting at/above which a queue turns amber (default 3)
@@ -109,6 +110,8 @@ export class QueueScroll extends LitElement {
     @property() region = "us1";
     @property() apiBase?: string;
     @property() channels = "";
+    /** Optional comma-separated queue IDs; if set, queue discovery is skipped. */
+    @property() queueIds = "";
     @property({ converter: { fromAttribute: (v: string | null) => v !== "false" && v !== "0" } })
     showSummary = true;
     @property({ type: Number }) pollInterval = 30;
@@ -122,7 +125,7 @@ export class QueueScroll extends LitElement {
     @state() private lastUpdated = 0; // epoch ms of the last successful stats poll
     @state() private lastError = "";
 
-    private queueIds: string[] = [];
+    private watchIds: string[] = [];
     private queuesLoadedAt = 0;
     private configKey = "";
     private pollTimer?: number;
@@ -275,7 +278,7 @@ export class QueueScroll extends LitElement {
     }
 
     protected updated(changed: PropertyValues<this>): void {
-        const relevant = ["orgId", "agentId", "teamId", "token", "region", "apiBase", "channels", "pollInterval"];
+        const relevant = ["orgId", "agentId", "teamId", "token", "region", "apiBase", "channels", "pollInterval", "queueIds"];
         if (!relevant.some((k) => changed.has(k as keyof QueueScroll))) return;
 
         if (!this.orgId || !this.agentId || !this.teamId || !this.token) {
@@ -284,11 +287,11 @@ export class QueueScroll extends LitElement {
         }
 
         // A token refresh alone must not reset everything — the next poll just uses the new token.
-        const key = [this.orgId, this.agentId, this.teamId, this.baseUrl, this.channels, this.pollInterval].join("|");
+        const key = [this.orgId, this.agentId, this.teamId, this.baseUrl, this.channels, this.pollInterval, this.queueIds].join("|");
         if (key === this.configKey) return;
 
         this.configKey = key;
-        this.queueIds = [];
+        this.watchIds = [];
         this.queuesLoadedAt = 0;
         this.stats = [];
         this.status = "loading";
@@ -314,10 +317,10 @@ export class QueueScroll extends LitElement {
         this.abort = new AbortController();
         try {
             const queuesStale = Date.now() - this.queuesLoadedAt > QUEUE_REFRESH_MS;
-            if (this.queueIds.length === 0 || queuesStale) {
+            if (this.watchIds.length === 0 || queuesStale) {
                 await this.loadQueues();
             }
-            if (this.queueIds.length === 0) {
+            if (this.watchIds.length === 0) {
                 this.stats = [];
                 this.status = "no-queues";
                 return;
@@ -361,44 +364,87 @@ export class QueueScroll extends LitElement {
         return res.json();
     }
 
-    /** GET a list endpoint, following meta.totalPages if the API paginates. */
+    /** GET an endpoint and follow meta.totalPages if it paginates. Returns every page's raw JSON. */
     private async getAllPages(url: string): Promise<any[]> {
         const first = await this.getJson(url);
-        const items: any[] = [...extractList(first)];
+        const pages: any[] = [first];
         const totalPages = Number(first?.meta?.totalPages ?? 1);
         for (let page = 1; page < Math.min(totalPages, MAX_PAGES); page++) {
             const sep = url.includes("?") ? "&" : "?";
-            items.push(...extractList(await this.getJson(`${url}${sep}page=${page}`)));
+            pages.push(await this.getJson(`${url}${sep}page=${page}`));
         }
-        return items;
+        return pages;
     }
 
     private async loadQueues(): Promise<void> {
+        // Manual override from the layout: skip discovery entirely.
+        const manual = this.queueIds
+            .split(",")
+            .map((q) => q.trim())
+            .filter(Boolean);
+        if (manual.length) {
+            this.watchIds = manual;
+            this.queuesLoadedAt = Date.now();
+            console.info(`[queue-scroll] using ${manual.length} queue ID(s) from the layout "queueIds" property`);
+            return;
+        }
+
         const org = `${this.baseUrl}/organization/${encodeURIComponent(this.orgId!)}`;
         const agent = encodeURIComponent(this.agentId!);
-        const urls = [
-            `${org}/v2/contact-service-queue/by-user-id/${agent}/agent-based-queues`,
-            `${org}/v2/contact-service-queue/by-user-id/${agent}/skill-based-queues`,
-            `${org}/team/${encodeURIComponent(this.teamId!)}/incoming-references`,
+        const team = this.teamId!;
+
+        type Source = { label: string; url: string; pick: (pages: any[]) => string[] };
+        const sources: Source[] = [
+            {
+                label: "agent-based queues",
+                url: `${org}/v2/contact-service-queue/by-user-id/${agent}/agent-based-queues`,
+                pick: (pages) => pages.flatMap((p) => extractList(p)).map((q) => q?.id).filter(Boolean),
+            },
+            {
+                label: "skill-based queues",
+                url: `${org}/v2/contact-service-queue/by-user-id/${agent}/skill-based-queues`,
+                pick: (pages) => pages.flatMap((p) => extractList(p)).map((q) => q?.id).filter(Boolean),
+            },
+            {
+                // Response shape varies (flat list or grouped by entity with nested "references"),
+                // so collect every id at any depth. Non-queue ids are harmless: they match no task.
+                label: "team incoming-references",
+                url: `${org}/team/${encodeURIComponent(team)}/incoming-references`,
+                pick: (pages) => pages.flatMap((p) => collectIds(p)),
+            },
+            {
+                // Team-based queues: list queues and keep those whose distribution groups mention the team.
+                label: "queues distributed to team",
+                url: `${org}/v2/contact-service-queue?pageSize=100`,
+                pick: (pages) =>
+                    pages
+                        .flatMap((p) => extractList(p))
+                        .filter((q) => q?.id && JSON.stringify(q).includes(team))
+                        .map((q) => q.id),
+            },
         ];
 
-        const results = await Promise.allSettled(urls.map((u) => this.getAllPages(u)));
+        const results = await Promise.allSettled(sources.map((src) => this.getAllPages(src.url)));
         const ids = new Set<string>();
         let failures = 0;
         results.forEach((r, i) => {
+            const src = sources[i];
             if (r.status === "fulfilled") {
-                r.value.forEach((item) => item?.id && ids.add(String(item.id)));
+                const found = src.pick(r.value).map(String);
+                found.forEach((id) => ids.add(id));
+                console.info(`[queue-scroll] ${src.label}: ${found.length} id(s)`, found);
             } else {
                 failures++;
                 if ((r.reason as Error)?.name !== "AbortError") {
-                    console.warn("[queue-scroll] queue lookup failed:", urls[i], r.reason);
+                    console.warn(`[queue-scroll] ${src.label} lookup failed:`, src.url, (r.reason as Error)?.message);
                 }
             }
         });
 
-        if (failures === urls.length) throw new Error("All queue lookups failed");
-
-        this.queueIds = [...ids];
+        if (failures === sources.length) throw new Error("All queue lookups failed");
+        ids.delete(team); // the team's own id may appear in its references
+        this.watchIds = [...ids];
+        console.info(`[queue-scroll] watching ${this.watchIds.length} queue/reference id(s)`);
         // Only mark as fresh if everything succeeded; otherwise retry on the next poll.
         this.queuesLoadedAt = failures === 0 ? Date.now() : 0;
     }
@@ -408,7 +454,7 @@ export class QueueScroll extends LitElement {
         const and: object[] = [
             { isActive: { equals: true } },
             { status: { equals: "parked" } }, // "parked" = waiting in queue
-            { or: this.queueIds.map((id) => ({ lastQueue: { id: { equals: id } } })) },
+            { or: this.watchIds.map((id) => ({ lastQueue: { id: { equals: id } } })) },
         ];
 
         const body = JSON.stringify({
@@ -529,7 +575,7 @@ export class QueueScroll extends LitElement {
         switch (this.status) {
             case "waiting-config": message = "Queue stats: waiting for sign-in…"; break;
             case "loading": message = "Loading queue stats…"; break;
-            case "no-queues": message = "No queues assigned"; break;
+            case "no-queues": message = "No queues found for this agent/team (see console)"; break;
             case "error": if (this.stats.length === 0) message = "Queue stats unavailable"; break;
             case "ok": if (this.stats.length === 0) message = "No contacts waiting"; break;
         }
@@ -551,6 +597,18 @@ export class QueueScroll extends LitElement {
             </div>
         `;
     }
+}
+
+/** Every string "id" found anywhere in a JSON value (depth-limited). */
+function collectIds(json: any, depth = 0, out: string[] = []): string[] {
+    if (depth > 8 || json === null || typeof json !== "object") return out;
+    if (Array.isArray(json)) {
+        json.forEach((v) => collectIds(v, depth + 1, out));
+        return out;
+    }
+    if (typeof json.id === "string" && json.id) out.push(json.id);
+    Object.values(json).forEach((v) => collectIds(v, depth + 1, out));
+    return out;
 }
 
 function extractList(json: any): any[] {
